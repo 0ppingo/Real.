@@ -1,0 +1,793 @@
+-- ============================================================
+--  AUTO PARRY SYSTEM — Advanced Prediction Edition
+--  Coloque em: StarterPlayerScripts (LocalScript)
+-- ============================================================
+
+local Players           = game:GetService("Players")
+local RunService        = game:GetService("RunService")
+local TweenService      = game:GetService("TweenService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService  = game:GetService("UserInputService")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera      = workspace.CurrentCamera
+
+-- ============================================================
+--  REMOTE
+-- ============================================================
+local Block = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("Block")
+
+-- ============================================================
+--  CONFIGURAÇÕES PADRÃO (ajustáveis pela GUI)
+-- ============================================================
+local Config = {
+    Enabled        = false,
+    Debug          = false,
+
+    DetectionRange  = 14,    -- studs
+    PredictionTime  = 0.12,  -- s — tempo de previsão de chegada do ataque
+    HoldTime        = 0.10,  -- s — quanto tempo mantém o block ativo
+    ReactionDelay   = 0.02,  -- s — pequeno atraso humano opcional
+    Cooldown        = 0.45,  -- s — cooldown interno entre parrys
+
+    -- Pesos de ameaça (quanto cada sinal contribui para o score)
+    Weight = {
+        FacingPlayer   = 30,
+        CloseRange     = 25,
+        Approaching    = 20,
+        AttackAnim     = 40,
+        HighSpeed      = 15,
+        HitboxDetected = 50,
+        TrailDetected  = 20,
+        SoundDetected  = 20,
+        StateChange    = 15,
+    },
+
+    ThreatThreshold = 55,  -- score mínimo para acionar o parry
+}
+
+-- ============================================================
+--  ESTADO INTERNO
+-- ============================================================
+local State = {
+    LastParryTime  = 0,
+    IsBlocking     = false,
+    CurrentTarget  = nil,
+    DebugLog       = {},
+}
+
+-- ============================================================
+--  UTILITÁRIOS
+-- ============================================================
+local function getChar()
+    return LocalPlayer.Character
+end
+
+local function getRootPart(char)
+    return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function getHumanoid(char)
+    return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function isAlive(char)
+    local hum = getHumanoid(char)
+    return hum and hum.Health > 0
+end
+
+local function log(msg)
+    if not Config.Debug then return end
+    local entry = os.clock()
+    table.insert(State.DebugLog, 1, {time = entry, msg = msg})
+    if #State.DebugLog > 30 then table.remove(State.DebugLog) end
+end
+
+-- ============================================================
+--  NÚCLEO DO PARRY
+-- ============================================================
+local function fireParry(reason)
+    local now = os.clock()
+    if State.IsBlocking then return end
+    if (now - State.LastParryTime) < Config.Cooldown then return end
+
+    State.LastParryTime = now
+    State.IsBlocking    = true
+
+    log("⚔ PARRY | " .. reason)
+
+    task.delay(Config.ReactionDelay, function()
+        Block:FireServer(true)
+        task.delay(Config.HoldTime, function()
+            Block:FireServer(false)
+            State.IsBlocking = false
+        end)
+    end)
+end
+
+-- ============================================================
+--  ANÁLISE DE ANIMAÇÕES
+-- ============================================================
+-- Palavras-chave comuns em nomes de animações de ataque
+local ATTACK_KEYWORDS = {
+    "attack", "swing", "slash", "hit", "strike", "punch",
+    "combo", "cast", "throw", "kick", "smash", "stab",
+    "ataque", "golpe", "corte",
+}
+
+local function isAttackAnimPlaying(char)
+    local animator = char:FindFirstChildOfClass("Animator")
+        or (char:FindFirstChild("Humanoid") and char.Humanoid:FindFirstChildOfClass("Animator"))
+    if not animator then return false end
+
+    for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+        local name = track.Name:lower()
+        for _, kw in ipairs(ATTACK_KEYWORDS) do
+            if name:find(kw) then return true end
+        end
+    end
+    return false
+end
+
+-- ============================================================
+--  DETECÇÃO DE HITBOX CRIADA PELO INIMIGO
+-- ============================================================
+-- Muitos jogos criam partes temporárias (hitboxes) nos personagens
+-- com nomes característicos durante o swing.
+local HITBOX_KEYWORDS = {"hitbox", "hurtbox", "damagepart", "attackbox", "sword_dmg"}
+
+local function hasActiveHitbox(char)
+    for _, v in ipairs(char:GetDescendants()) do
+        if v:IsA("BasePart") then
+            local name = v.Name:lower()
+            for _, kw in ipairs(HITBOX_KEYWORDS) do
+                if name:find(kw) then return true end
+            end
+        end
+    end
+    return false
+end
+
+-- ============================================================
+--  DETECÇÃO DE TRAIL / EFEITO VISUAL DE ATAQUE
+-- ============================================================
+local function hasActiveTrail(char)
+    for _, v in ipairs(char:GetDescendants()) do
+        if (v:IsA("Trail") or v:IsA("ParticleEmitter") or v:IsA("Beam")) and v.Enabled then
+            return true
+        end
+    end
+    return false
+end
+
+-- ============================================================
+--  DETECÇÃO DE SOM DE ATAQUE
+-- ============================================================
+local ATTACK_SOUND_KEYWORDS = {"swing", "slash", "attack", "whoosh", "hit", "sword"}
+
+local function hasAttackSound(char)
+    for _, v in ipairs(char:GetDescendants()) do
+        if v:IsA("Sound") and v.IsPlaying then
+            local name = v.Name:lower()
+            for _, kw in ipairs(ATTACK_SOUND_KEYWORDS) do
+                if name:find(kw) then return true end
+            end
+        end
+    end
+    return false
+end
+
+-- ============================================================
+--  AVALIAÇÃO DE AMEAÇA DE UM ALVO
+-- ============================================================
+local function evaluateThreat(targetChar)
+    local myChar = getChar()
+    if not myChar or not isAlive(myChar) then return 0, {} end
+
+    local myRoot = getRootPart(myChar)
+    local tRoot  = getRootPart(targetChar)
+    if not myRoot or not tRoot then return 0, {} end
+
+    local dist = (myRoot.Position - tRoot.Position).Magnitude
+    if dist > Config.DetectionRange then return 0, {} end
+
+    local score   = 0
+    local signals = {}
+
+    -- 1. Proximidade
+    local proximity = 1 - (dist / Config.DetectionRange)
+    local closeScore = math.floor(proximity * Config.Weight.CloseRange)
+    score = score + closeScore
+    if closeScore > 5 then
+        table.insert(signals, string.format("Dist=%.1f", dist))
+    end
+
+    -- 2. Está olhando para o meu personagem?
+    local toMe     = (myRoot.Position - tRoot.Position).Unit
+    local lookVec  = tRoot.CFrame.LookVector
+    local dot      = lookVec:Dot(toMe)
+    if dot > 0.5 then
+        score = score + Config.Weight.FacingPlayer
+        table.insert(signals, "OlhandoParaMim")
+    end
+
+    -- 3. Está se aproximando?
+    local velocity = tRoot.AssemblyLinearVelocity
+    local approachDot = velocity.Unit:Dot(toMe)
+    if approachDot > 0.3 and velocity.Magnitude > 2 then
+        score = score + Config.Weight.Approaching
+        table.insert(signals, string.format("Aprox=%.1fm/s", velocity.Magnitude))
+    end
+
+    -- 4. Alta velocidade (dash/sprint)
+    if velocity.Magnitude > 18 then
+        score = score + Config.Weight.HighSpeed
+        table.insert(signals, "AltaVelocidade")
+    end
+
+    -- 5. Animação de ataque ativa
+    if isAttackAnimPlaying(targetChar) then
+        score = score + Config.Weight.AttackAnim
+        table.insert(signals, "AnimAtaque")
+    end
+
+    -- 6. Hitbox detectada
+    if hasActiveHitbox(targetChar) then
+        score = score + Config.Weight.HitboxDetected
+        table.insert(signals, "HitboxAtiva")
+    end
+
+    -- 7. Trail / efeito de ataque
+    if hasActiveTrail(targetChar) then
+        score = score + Config.Weight.TrailDetected
+        table.insert(signals, "TrailAtivo")
+    end
+
+    -- 8. Som de ataque
+    if hasAttackSound(targetChar) then
+        score = score + Config.Weight.SoundDetected
+        table.insert(signals, "SomAtaque")
+    end
+
+    -- Previsão temporal: o inimigo vai chegar em breve?
+    if velocity.Magnitude > 1 then
+        local timeToReach = dist / velocity.Magnitude
+        if timeToReach < Config.PredictionTime + 0.2 then
+            score = score + 10
+            table.insert(signals, string.format("ETA=%.2fs", timeToReach))
+        end
+    end
+
+    return score, signals
+end
+
+-- ============================================================
+--  LOOP PRINCIPAL DE DETECÇÃO
+-- ============================================================
+local function scanThreats()
+    local myChar = getChar()
+    if not myChar or not isAlive(myChar) then return end
+
+    local bestScore   = 0
+    local bestTarget  = nil
+    local bestSignals = {}
+
+    -- Varrer todos os personagens na workspace
+    for _, model in ipairs(workspace:GetChildren()) do
+        if model ~= myChar and model:IsA("Model") then
+            local hum = model:FindFirstChildOfClass("Humanoid")
+            if hum and hum.Health > 0 then
+                local score, signals = evaluateThreat(model)
+                if score > bestScore then
+                    bestScore   = score
+                    bestTarget  = model
+                    bestSignals = signals
+                end
+            end
+        end
+    end
+
+    -- Varrer também personagens de players
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            local char = player.Character
+            if char and isAlive(char) then
+                local score, signals = evaluateThreat(char)
+                if score > bestScore then
+                    bestScore   = score
+                    bestTarget  = char
+                    bestSignals = signals
+                end
+            end
+        end
+    end
+
+    State.CurrentTarget = bestTarget
+
+    if bestScore >= Config.ThreatThreshold then
+        local reason = table.concat(bestSignals, " | ")
+        fireParry(reason)
+    end
+
+    -- Atualiza debug UI se necessário
+    if Config.Debug and bestTarget then
+        local myRoot = getRootPart(myChar)
+        local tRoot  = getRootPart(bestTarget)
+        if myRoot and tRoot then
+            local dist = (myRoot.Position - tRoot.Position).Magnitude
+            updateDebugLabel(
+                string.format(
+                    "🎯 %s\n📏 %.1f studs | Score: %d\n🔍 %s\n⏱ CD: %.2fs",
+                    bestTarget.Name,
+                    dist,
+                    bestScore,
+                    table.concat(bestSignals, ", "),
+                    math.max(0, Config.Cooldown - (os.clock() - State.LastParryTime))
+                )
+            )
+        end
+    elseif Config.Debug then
+        updateDebugLabel("🔍 Sem ameaças detectadas")
+    end
+end
+
+-- placeholder definido antes da GUI
+function updateDebugLabel(_) end
+
+-- ============================================================
+--  GUI — MOBILE-FIRST
+-- ============================================================
+local function buildGUI()
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name            = "AutoParryGUI"
+    screenGui.ResetOnSpawn    = false
+    screenGui.ZIndexBehavior  = Enum.ZIndexBehavior.Sibling
+    screenGui.IgnoreGuiInset  = true
+    screenGui.Parent          = LocalPlayer.PlayerGui
+
+    -- ── Paleta ──────────────────────────────────────────────
+    local C = {
+        bg       = Color3.fromRGB(10,  12,  20),
+        panel    = Color3.fromRGB(16,  19,  32),
+        border   = Color3.fromRGB(30,  35,  60),
+        accent   = Color3.fromRGB(80, 160, 255),
+        accentON = Color3.fromRGB(60, 220, 140),
+        text     = Color3.fromRGB(210, 215, 235),
+        muted    = Color3.fromRGB(100, 110, 145),
+        red      = Color3.fromRGB(255,  75,  90),
+        slider   = Color3.fromRGB(30,  36,  60),
+        sliderFg = Color3.fromRGB(80, 160, 255),
+    }
+
+    -- ── Frame principal ──────────────────────────────────────
+    local main = Instance.new("Frame")
+    main.Name            = "Main"
+    main.Size            = UDim2.new(0, 290, 0, 0)  -- altura auto
+    main.Position        = UDim2.new(0, 20, 0, 80)
+    main.BackgroundColor3 = C.bg
+    main.BorderSizePixel = 0
+    main.ClipsDescendants = true
+    main.Parent          = screenGui
+
+    Instance.new("UICorner", main).CornerRadius = UDim.new(0, 14)
+
+    local stroke = Instance.new("UIStroke", main)
+    stroke.Color     = C.border
+    stroke.Thickness = 1.2
+
+    -- ── Header ──────────────────────────────────────────────
+    local header = Instance.new("Frame")
+    header.Name              = "Header"
+    header.Size              = UDim2.new(1, 0, 0, 44)
+    header.BackgroundColor3  = C.panel
+    header.BorderSizePixel   = 0
+    header.Parent            = main
+
+    Instance.new("UICorner", header).CornerRadius = UDim.new(0, 14)
+
+    -- recorta canto inferior do header
+    local headerFix = Instance.new("Frame")
+    headerFix.Size             = UDim2.new(1, 0, 0, 14)
+    headerFix.Position         = UDim2.new(0, 0, 1, -14)
+    headerFix.BackgroundColor3 = C.panel
+    headerFix.BorderSizePixel  = 0
+    headerFix.Parent           = header
+
+    -- ícone
+    local icon = Instance.new("TextLabel")
+    icon.Size              = UDim2.new(0, 28, 0, 28)
+    icon.Position          = UDim2.new(0, 10, 0.5, -14)
+    icon.BackgroundColor3  = C.accent
+    icon.Text              = "⚔"
+    icon.TextColor3        = Color3.fromRGB(255,255,255)
+    icon.TextSize          = 15
+    icon.Font              = Enum.Font.GothamBold
+    icon.Parent            = header
+    Instance.new("UICorner", icon).CornerRadius = UDim.new(0, 6)
+
+    local title = Instance.new("TextLabel")
+    title.Size          = UDim2.new(0, 160, 1, 0)
+    title.Position      = UDim2.new(0, 46, 0, 0)
+    title.BackgroundTransparency = 1
+    title.Text          = "AUTO PARRY"
+    title.TextColor3    = C.text
+    title.TextSize      = 13
+    title.Font          = Enum.Font.GothamBold
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent        = header
+
+    local subtitle = Instance.new("TextLabel")
+    subtitle.Size          = UDim2.new(0, 160, 0, 14)
+    subtitle.Position      = UDim2.new(0, 47, 0, 24)
+    subtitle.BackgroundTransparency = 1
+    subtitle.Text          = "Prediction Engine"
+    subtitle.TextColor3    = C.muted
+    subtitle.TextSize      = 10
+    subtitle.Font          = Enum.Font.Gotham
+    subtitle.TextXAlignment = Enum.TextXAlignment.Left
+    subtitle.Parent        = header
+
+    -- botão minimizar
+    local minBtn = Instance.new("TextButton")
+    minBtn.Size             = UDim2.new(0, 28, 0, 28)
+    minBtn.Position         = UDim2.new(1, -38, 0.5, -14)
+    minBtn.BackgroundColor3 = C.border
+    minBtn.Text             = "−"
+    minBtn.TextColor3       = C.text
+    minBtn.TextSize         = 18
+    minBtn.Font             = Enum.Font.GothamBold
+    minBtn.BorderSizePixel  = 0
+    minBtn.Parent           = header
+    Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 6)
+
+    -- ── Corpo scrollável ────────────────────────────────────
+    local body = Instance.new("ScrollingFrame")
+    body.Name                   = "Body"
+    body.Size                   = UDim2.new(1, 0, 0, 0)
+    body.Position               = UDim2.new(0, 0, 0, 44)
+    body.BackgroundTransparency = 1
+    body.BorderSizePixel        = 0
+    body.ScrollBarThickness     = 3
+    body.ScrollBarImageColor3   = C.border
+    body.CanvasSize             = UDim2.new(0, 0, 0, 0)
+    body.AutomaticCanvasSize    = Enum.AutomaticSize.Y
+    body.Parent                 = main
+
+    local bodyLayout = Instance.new("UIListLayout", body)
+    bodyLayout.Padding         = UDim.new(0, 4)
+    bodyLayout.FillDirection   = Enum.FillDirection.Vertical
+    bodyLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+    bodyLayout.SortOrder       = Enum.SortOrder.LayoutOrder
+
+    local bodyPad = Instance.new("UIPadding", body)
+    bodyPad.PaddingLeft   = UDim.new(0, 10)
+    bodyPad.PaddingRight  = UDim.new(0, 10)
+    bodyPad.PaddingTop    = UDim.new(0, 8)
+    bodyPad.PaddingBottom = UDim.new(0, 10)
+
+    -- ── Helpers de componentes ───────────────────────────────
+    local function makeSection(labelText, order)
+        local lbl = Instance.new("TextLabel")
+        lbl.Size          = UDim2.new(1, 0, 0, 18)
+        lbl.BackgroundTransparency = 1
+        lbl.Text          = labelText
+        lbl.TextColor3    = C.muted
+        lbl.TextSize      = 10
+        lbl.Font          = Enum.Font.GothamBold
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.LayoutOrder   = order
+        lbl.Parent        = body
+        return lbl
+    end
+
+    local function makeToggle(labelText, initVal, order, onChange)
+        local row = Instance.new("Frame")
+        row.Size             = UDim2.new(1, 0, 0, 40)
+        row.BackgroundColor3 = C.panel
+        row.BorderSizePixel  = 0
+        row.LayoutOrder      = order
+        row.Parent           = body
+        Instance.new("UICorner", row).CornerRadius = UDim.new(0, 10)
+
+        local lbl = Instance.new("TextLabel")
+        lbl.Size          = UDim2.new(1, -60, 1, 0)
+        lbl.Position      = UDim2.new(0, 12, 0, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Text          = labelText
+        lbl.TextColor3    = C.text
+        lbl.TextSize      = 13
+        lbl.Font          = Enum.Font.Gotham
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.Parent        = row
+
+        -- Track do toggle
+        local track = Instance.new("Frame")
+        track.Size             = UDim2.new(0, 40, 0, 22)
+        track.Position         = UDim2.new(1, -52, 0.5, -11)
+        track.BackgroundColor3 = initVal and C.accentON or C.border
+        track.BorderSizePixel  = 0
+        track.Parent           = row
+        Instance.new("UICorner", track).CornerRadius = UDim.new(0, 11)
+
+        local knob = Instance.new("Frame")
+        knob.Size             = UDim2.new(0, 18, 0, 18)
+        knob.Position         = initVal and UDim2.new(1, -20, 0.5, -9) or UDim2.new(0, 2, 0.5, -9)
+        knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+        knob.BorderSizePixel  = 0
+        knob.Parent           = track
+        Instance.new("UICorner", knob).CornerRadius = UDim.new(0, 9)
+
+        local value = initVal
+        local btn = Instance.new("TextButton")
+        btn.Size             = UDim2.new(1, 0, 1, 0)
+        btn.BackgroundTransparency = 1
+        btn.Text             = ""
+        btn.Parent           = row
+
+        btn.MouseButton1Click:Connect(function()
+            value = not value
+            local tw = TweenService:Create
+            tw(track, TweenInfo.new(0.18), {BackgroundColor3 = value and C.accentON or C.border}):Play()
+            tw(knob,  TweenInfo.new(0.18), {Position = value and UDim2.new(1,-20,0.5,-9) or UDim2.new(0,2,0.5,-9)}):Play()
+            onChange(value)
+        end)
+
+        return row
+    end
+
+    local function makeSlider(labelText, min, max, initVal, decimals, order, onChange)
+        local row = Instance.new("Frame")
+        row.Size             = UDim2.new(1, 0, 0, 52)
+        row.BackgroundColor3 = C.panel
+        row.BorderSizePixel  = 0
+        row.LayoutOrder      = order
+        row.Parent           = body
+        Instance.new("UICorner", row).CornerRadius = UDim.new(0, 10)
+
+        local fmt = "%." .. decimals .. "f"
+
+        local header2 = Instance.new("Frame")
+        header2.Size             = UDim2.new(1, 0, 0, 24)
+        header2.BackgroundTransparency = 1
+        header2.Parent           = row
+
+        local lbl = Instance.new("TextLabel")
+        lbl.Size          = UDim2.new(0.7, 0, 1, 0)
+        lbl.Position      = UDim2.new(0, 12, 0, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Text          = labelText
+        lbl.TextColor3    = C.text
+        lbl.TextSize      = 12
+        lbl.Font          = Enum.Font.Gotham
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.Parent        = header2
+
+        local valLbl = Instance.new("TextLabel")
+        valLbl.Size          = UDim2.new(0.3, -12, 1, 0)
+        valLbl.Position      = UDim2.new(0.7, 0, 0, 0)
+        valLbl.BackgroundTransparency = 1
+        valLbl.Text          = string.format(fmt, initVal)
+        valLbl.TextColor3    = C.accent
+        valLbl.TextSize      = 12
+        valLbl.Font          = Enum.Font.GothamBold
+        valLbl.TextXAlignment = Enum.TextXAlignment.Right
+        valLbl.Parent        = header2
+
+        local trackBg = Instance.new("Frame")
+        trackBg.Size             = UDim2.new(1, -24, 0, 6)
+        trackBg.Position         = UDim2.new(0, 12, 0, 34)
+        trackBg.BackgroundColor3 = C.slider
+        trackBg.BorderSizePixel  = 0
+        trackBg.Parent           = row
+        Instance.new("UICorner", trackBg).CornerRadius = UDim.new(0, 3)
+
+        local fill = Instance.new("Frame")
+        local initPct = (initVal - min) / (max - min)
+        fill.Size             = UDim2.new(initPct, 0, 1, 0)
+        fill.BackgroundColor3 = C.sliderFg
+        fill.BorderSizePixel  = 0
+        fill.Parent           = trackBg
+        Instance.new("UICorner", fill).CornerRadius = UDim.new(0, 3)
+
+        local handle = Instance.new("Frame")
+        handle.Size             = UDim2.new(0, 14, 0, 14)
+        handle.Position         = UDim2.new(initPct, -7, 0.5, -7)
+        handle.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+        handle.BorderSizePixel  = 0
+        handle.Parent           = trackBg
+        Instance.new("UICorner", handle).CornerRadius = UDim.new(0, 7)
+
+        local dragging = false
+
+        local function updateSlider(inputX)
+            local abs = trackBg.AbsolutePosition.X
+            local wid = trackBg.AbsoluteSize.X
+            local pct = math.clamp((inputX - abs) / wid, 0, 1)
+            local val = min + (max - min) * pct
+            -- arredonda ao decimal certo
+            local mult = 10 ^ decimals
+            val = math.floor(val * mult + 0.5) / mult
+
+            fill.Size     = UDim2.new(pct, 0, 1, 0)
+            handle.Position = UDim2.new(pct, -7, 0.5, -7)
+            valLbl.Text   = string.format(fmt, val)
+            onChange(val)
+        end
+
+        local hitArea = Instance.new("TextButton")
+        hitArea.Size             = UDim2.new(1, 0, 0, 26)
+        hitArea.Position         = UDim2.new(0, 0, 0, 26)
+        hitArea.BackgroundTransparency = 1
+        hitArea.Text             = ""
+        hitArea.Parent           = row
+
+        hitArea.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.Touch
+            or input.UserInputType == Enum.UserInputType.MouseButton1 then
+                dragging = true
+                updateSlider(input.Position.X)
+            end
+        end)
+        hitArea.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.Touch
+            or input.UserInputType == Enum.UserInputType.MouseButton1 then
+                dragging = false
+            end
+        end)
+        UserInputService.InputChanged:Connect(function(input)
+            if dragging and (
+                input.UserInputType == Enum.UserInputType.Touch or
+                input.UserInputType == Enum.UserInputType.MouseMove
+            ) then
+                updateSlider(input.Position.X)
+            end
+        end)
+
+        return row
+    end
+
+    -- ── Debug panel ─────────────────────────────────────────
+    local debugFrame = Instance.new("Frame")
+    debugFrame.Name            = "DebugFrame"
+    debugFrame.Size            = UDim2.new(1, 0, 0, 0)
+    debugFrame.BackgroundColor3 = Color3.fromRGB(8, 10, 18)
+    debugFrame.BorderSizePixel = 0
+    debugFrame.ClipsDescendants = true
+    debugFrame.LayoutOrder     = 99
+    debugFrame.Parent          = body
+    Instance.new("UICorner", debugFrame).CornerRadius = UDim.new(0, 10)
+
+    local debugLbl = Instance.new("TextLabel")
+    debugLbl.Size          = UDim2.new(1, -16, 1, -12)
+    debugLbl.Position      = UDim2.new(0, 8, 0, 6)
+    debugLbl.BackgroundTransparency = 1
+    debugLbl.Text          = "🔍 Debug desativado"
+    debugLbl.TextColor3    = C.muted
+    debugLbl.TextSize      = 10
+    debugLbl.Font          = Enum.Font.Code
+    debugLbl.TextXAlignment = Enum.TextXAlignment.Left
+    debugLbl.TextYAlignment = Enum.TextYAlignment.Top
+    debugLbl.TextWrapped   = true
+    debugLbl.Parent        = debugFrame
+
+    local function setDebugVisible(show)
+        TweenService:Create(debugFrame, TweenInfo.new(0.2), {
+            Size = UDim2.new(1, 0, 0, show and 90 or 0)
+        }):Play()
+    end
+
+    -- injeta a função global
+    function updateDebugLabel(msg)
+        if Config.Debug then
+            debugLbl.Text = msg
+        end
+    end
+
+    -- ── Construção dos controles ─────────────────────────────
+    makeSection("  CONTROLES", 1)
+
+    makeToggle("Auto Parry", Config.Enabled, 2, function(v)
+        Config.Enabled = v
+        icon.BackgroundColor3 = v and C.accentON or C.accent
+    end)
+
+    makeToggle("Debug Visual", Config.Debug, 3, function(v)
+        Config.Debug = v
+        setDebugVisible(v)
+        if not v then debugLbl.Text = "🔍 Debug desativado" end
+    end)
+
+    makeSection("  TIMING", 10)
+
+    makeSlider("Prediction Time (s)", 0.02, 0.30, Config.PredictionTime, 2, 11, function(v)
+        Config.PredictionTime = v
+    end)
+    makeSlider("Hold Time (s)", 0.05, 0.25, Config.HoldTime, 2, 12, function(v)
+        Config.HoldTime = v
+    end)
+    makeSlider("Reaction Delay (s)", 0.00, 0.08, Config.ReactionDelay, 2, 13, function(v)
+        Config.ReactionDelay = v
+    end)
+    makeSlider("Cooldown (s)", 0.20, 1.00, Config.Cooldown, 2, 14, function(v)
+        Config.Cooldown = v
+    end)
+
+    makeSection("  DETECÇÃO", 20)
+
+    makeSlider("Detection Range (studs)", 5, 30, Config.DetectionRange, 0, 21, function(v)
+        Config.DetectionRange = v
+    end)
+
+    -- debug output (começa oculto)
+    setDebugVisible(false)
+
+    -- ── Resize automático do main ────────────────────────────
+    bodyLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+        local h = bodyLayout.AbsoluteContentSize.Y + 28
+        body.Size = UDim2.new(1, 0, 0, math.min(h, 420))
+        main.Size = UDim2.new(0, 290, 0, 44 + body.Size.Y.Offset)
+    end)
+
+    -- ── Minimizar ────────────────────────────────────────────
+    local minimized = false
+    minBtn.MouseButton1Click:Connect(function()
+        minimized = not minimized
+        minBtn.Text = minimized and "+" or "−"
+        TweenService:Create(main, TweenInfo.new(0.22, Enum.EasingStyle.Quad), {
+            Size = minimized
+                and UDim2.new(0, 290, 0, 44)
+                or  UDim2.new(0, 290, 0, 44 + body.Size.Y.Offset)
+        }):Play()
+        body.Visible = not minimized
+    end)
+
+    -- ── Arrastar (drag) ──────────────────────────────────────
+    local dragStart, startPos
+    header.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch
+        or input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragStart = input.Position
+            startPos  = main.Position
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if dragStart and (
+            input.UserInputType == Enum.UserInputType.Touch or
+            input.UserInputType == Enum.UserInputType.MouseMove
+        ) then
+            local delta = input.Position - dragStart
+            main.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y
+            )
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch
+        or input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragStart = nil
+        end
+    end)
+end
+
+-- ============================================================
+--  INICIALIZAÇÃO
+-- ============================================================
+buildGUI()
+
+-- Loop principal (roda a ~30 Hz para economizar performance)
+local TICK = 1/30
+local acc  = 0
+
+RunService.Heartbeat:Connect(function(dt)
+    if not Config.Enabled then return end
+    acc = acc + dt
+    if acc < TICK then return end
+    acc = 0
+    scanThreats()
+end)
+
+-- Fallback de segurança: remove block se script encerrar
+game:BindToClose(function()
+    pcall(function() Block:FireServer(false) end)
+end)
